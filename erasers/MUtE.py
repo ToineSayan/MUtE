@@ -3,6 +3,8 @@ from tqdm import tqdm
 import numpy as np
 import warnings
 from sklearn.neural_network import MLPClassifier
+from sklearn.utils.class_weight import compute_sample_weight
+import time
 
 
 
@@ -150,7 +152,8 @@ class RandomRotation:
     """GPU PCA using torch.linalg.eigh."""
     name: str = "random"
 
-    def __init__(self):
+    def __init__(self, dtype):
+        self.dtype = dtype
         self.mean = None
         self.components = None
 
@@ -179,8 +182,9 @@ class RandomRotation:
         # This prevents the distribution from being biased by the QR algorithm logic
         d = torch.diag(R).sign()
         Q *= d
-        
-        self.components = Q
+
+        # print(self.dtype)
+        self.components = Q.double() if self.dtype == torch.double else Q.float()
 
     def transform(self, X: torch.Tensor, Z=None) -> torch.Tensor:
         return torch.mm(X - self.mean, self.components)
@@ -239,11 +243,17 @@ class ClassConditionalMarginalHistogramUniformization:
         return self
 
     def transform(self, x, z):
+        # handle properly the case when x is 1D and needs to be treated as 2D for the transformation
         x_out = torch.zeros_like(x)
         for label, mapper in self.cc_mapping.items():
             mask = (z == label)
+            # print(mask.shape)
+            
             if mask.any():
-                x_out[mask] = mapper.transform(x[mask])
+                x_masked = x[mask] if x[mask].ndim == 2 else x[mask][:, None]
+                # print(x_masked.shape, x_out.shape, x_out[mask].shape, mapper.transform(x_masked).shape)
+                # x_out[mask] = mapper.transform(x_masked) if x_masked.shape[1] > 1 else mapper.transform(x_masked)[:, 0]
+                x_out[mask] = mapper.transform(x_masked)
         return x_out
 
     def inverse_transform(self, x, z):
@@ -280,6 +290,7 @@ class MUtE:
         self.rotation = rotation # to remove
         self.nsteps = nsteps
         self.verbose = verbose
+
 
         if (isinstance(rotation_scheme, str) and rotation_scheme in ['alternate', 'global']):
             self.rotation_scheme = rotation_scheme
@@ -341,7 +352,7 @@ class MUtE:
         Returns:
             rot: the fitted rotation object
         '''
-        rot = PCARotation() if self.rotation == 'pca' else RandomRotation()
+        rot = PCARotation() if self.rotation == 'pca' else RandomRotation(self.data_type)
         if self.rotation_scheme == 'alternate': 
             rot.fit(x[z==self.unique_classes[iteration % len(self.unique_classes)].item()])
         elif self.rotation_scheme == 'global':
@@ -440,6 +451,7 @@ class MUtE:
             x_: the transformed data after applying the MUtE process
         '''
         # get the backend and device for the input data and transform x to a torch tensor on the correct device if it's not already
+        self.data_type = x.dtype
         x_, x_backend, x_device = self._set_backend_and_device(x)
         z, _, _ = self._set_backend_and_device(z)
 
@@ -560,11 +572,17 @@ class MUtE:
         x = x.to('cpu') if torch.is_tensor(x) else x
         z = z.to('cpu') if torch.is_tensor(z) else z
 
+        # get the time before fitting the classifier
+        start_time = time.time()
+
+        sw = compute_sample_weight(class_weight="balanced", y=z)
         self.class_clf = MLPClassifier(random_state=self.seed, max_iter=1000, early_stopping=True, validation_fraction=0.1)
-        self.class_clf.fit(x[:self.max_num_samples_classifier_fit], z[:self.max_num_samples_classifier_fit])
+        self.class_clf.fit(x[:self.max_num_samples_classifier_fit], z[:self.max_num_samples_classifier_fit], sample_weight=sw[:self.max_num_samples_classifier_fit])
         self.class_clf_fitted = True
         if self.verbose:
             print(f"Class predictor trained with accuracy (on train set): {self.class_clf.score(x, z)}")
+            end_time = time.time()
+            print(f"Time taken to fit class predictor: {end_time - start_time:.2f} seconds")
 
     def set_class_predictor(self, clf):
         if not hasattr(clf, 'predict'):
@@ -572,11 +590,60 @@ class MUtE:
         self.class_clf = clf
         self.class_clf_fitted = True
 
+    def inverse_rotate(self, q):
+        q, q_backend, q_device = self._set_backend_and_device(q)
+        # in self.mappings, we look for all the PCARotation instances and use them to calculate a global rotation
+        for m in reversed(self.mappings):
+            if isinstance(m, PCARotation):
+                q = m.inverse_transform(q)
+            
+        return self._set_back_to_original_backend(q, q_backend, q_device)
 
+    def evaluate(self, x, z=None, eval_fns=None):
+        x_backend = self._get_backend(x)
+        x_device = self._get_device(x)
+        z_backend = self._get_backend(z)
+        z_device = self._get_device(z)
+        if eval_fns is None:
+            return []
+        else:
+            eval_results = [[] for _ in range(len(eval_fns))]
+        
+        x, x_backend, x_device = self._set_backend_and_device(x)
+        if z is not None:
+            z, z_backend, z_device = self._set_backend_and_device(z)
+        
+        z_hat = self._get_z_hat(x, z)
+        
+
+        # intial evaluation before any transformations
+        for j, fn in enumerate(eval_fns):
+            eval_results[j].append(
+                fn(
+                    self._set_back_to_original_backend(x, x_backend, x_device), 
+                    self._set_back_to_original_backend(z, z_backend, z_device)
+                    )
+                )
+
+
+        for i, m in enumerate(self.mappings):
+            if isinstance(m, (PCARotation, InverseGaussCDF, InverseRotation)):
+                x = m.transform(x)
+            else:
+                x = m.transform(x, z_hat)
+
+            if isinstance(m, (InverseGaussCDF)) and eval_fns is not None:
+                for j, fn in enumerate(eval_fns):
+                    eval_results[j].append(
+                        fn(
+                            self._set_back_to_original_backend(x, x_backend, x_device), 
+                            self._set_back_to_original_backend(z, z_backend, z_device)
+                            )
+                        )
+
+        return eval_results
+    
   
-
-
-
 
 
 

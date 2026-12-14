@@ -9,8 +9,8 @@ from data.utils import load_data
 from eval.fairness import demographic_parity, TPR_RMS, train_clfs
 
 
-config_path = "configs/biasbios_MUtE.yml"
-# config_path = "configs/DIAL_MUtE.yml"
+# config_path = "configs/biasbios_MUtE.yml"
+config_path = "configs/DIAL_MUtE.yml"
 
 
 
@@ -61,7 +61,7 @@ if majority_class_y is not None:
 ####################################################################
 
 
-nprobing = 5
+nprobing = 10
 max_length = 30
 num_training_samples = 50000
 
@@ -95,7 +95,7 @@ print("\nTest 1: Z available along Y at training time (optimal erasure)")
 print("-" * 40)
 
 
-erasure_model = MUtE(**config["primary_erasure_model_init_params"])
+erasure_model = MUtE(**config["erasure_model_init_params"])
 erasure_model.optimal_erasure = True # we consider that Z is available along Y
 erasure_model.fit(x, z)
 
@@ -125,7 +125,7 @@ print(f"{'original':<{max_length}}: {dp_mean:.4f} ({dp_std:.4f})")
 print("\nTest 2: Z not available along Y (empirical erasure)")
 print("-" * 40)
 
-erasure_model = MUtE(**config["primary_erasure_model_init_params"])
+erasure_model = MUtE(**config["erasure_model_init_params"])
 erasure_model.optimal_erasure = False # we consider that Z is not available along Y
 erasure_model.fit(x_extracted, z_extracted)
 

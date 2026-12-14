@@ -14,8 +14,8 @@ import sys
 import time
 
 
-# config_path = "configs/biasbios_MUtE.yml"
-config_path = "configs/DIAL_MUtE.yml"
+config_path = "configs/biasbios_MUtE.yml"
+# config_path = "configs/DIAL_MUtE.yml"
 
 
 # Load the configuration
@@ -85,12 +85,15 @@ print("-" * 40)
 
 # measure the time taken to fit the erasure model and transform the data
 erasure_model.optimal_erasure = False
+# erasure_model.nsteps = 100
 start_time = time.time()
 x_orig =erasure_model.fit_transform(x,z)
 fit_time = time.time() - start_time
 print(f"Time taken to fit the erasure model: {fit_time:.2f} seconds")
 
 # measure the time taken to transform the data using the fitted erasure model
+x_val_orig = erasure_model.transform(x_val, z_val)
+
 start_time = time.time()
 x_test_orig = erasure_model.transform(x_test, z_test)
 end_time = time.time()
@@ -106,21 +109,27 @@ from sklearn.decomposition import PCA
 
 pca = PCA(whiten=True)
 x_ = pca.fit_transform(x)
+x_val_ = pca.transform(x_val)
+x_test_ = pca.transform(x_test)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 x_ = torch.from_numpy(x_).float().to(device)
 x_orig = torch.from_numpy(x_orig).float().to(device)
+x_val_ = torch.from_numpy(x_val_).float().to(device)
+x_val_orig = torch.from_numpy(x_val_orig).float().to(device)
+x_test_ = torch.from_numpy(x_test_).float().to(device)
+x_test_orig = torch.from_numpy(x_test_orig).float().to(device)
 surrogate_model = MLP(input_size=x_.shape[1], output_size=x_orig.shape[1], hidden_size=2*x_.shape[1], num_layers=3, activation='tanh', layer_norm=True).to(device)
 print(surrogate_model)
 print(f"Number of parameters: {surrogate_model.count_parameters()}")
 
 surrogate_model.train_model(
-    x_train=x_[2000:],
-    y_train=x_orig[2000:],
-    x_val=x_[:2000],
-    y_val=x_orig[:2000],
+    x_train=x_,
+    y_train=x_orig,
+    x_val=x_val_,
+    y_val=x_val_orig,
     learning_rate=0.001,
-    num_epochs=10,
+    num_epochs=1500,
     batch_size=2048,
     patience=50,
     device=device
@@ -130,6 +139,10 @@ surrogate_model.eval()
 surrogate_model = surrogate_model.to('cpu')
 x_ = x_.cpu()
 x_orig = x_orig.detach().cpu().numpy()
+x_val_ = x_val_.detach().cpu().numpy()
+x_val_orig = x_val_orig.detach().cpu().numpy()
+x_test_ = x_test_.detach().cpu().numpy()
+x_test_orig = x_test_orig.detach().cpu().numpy()
 
 with torch.no_grad():
     x_ = surrogate_model(x_).numpy()
@@ -162,22 +175,23 @@ print("-" * 40)
 nprobing = 5
 max_length = 30
 print(f"\n{'Evaluation':<{max_length}}: Utility MSE ↓")
-print(f"{'optimal MUtE*':<{max_length}}: {utility_MSE(x, x_orig):.4f} (approx. 0 expected)")
-print(f"{'surrogate':<{max_length}}: {utility_MSE(x, x_):.6f}") # => 0.075 - 0.084 (approx)
+
+batch_size = 1024 
 
 
 print(f"\n{'Evaluation':<{max_length}}: Probing accuracy  ↓ (nonlinear probe)")
-train_acc, test_acc, train_std, test_std = nonlinear_probing(x_orig, z, x_test_orig, z_test, nprobing=nprobing, random_state=seed)
-print(f"{'optimal MUtE*':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-train_acc, test_acc, train_std, test_std = nonlinear_probing(x_orig, z, x_test_, z_test, nprobing=nprobing, random_state=seed)
+# train_acc, test_acc, train_std, test_std = nonlinear_probing(x_orig, z, x_test_orig, z_test, nprobing=nprobing, random_state=seed, accelerate=True)
+train_acc, test_acc, train_std, test_std = nonlinear_probing(x_orig, z, x_test_orig, z_test, nprobing=nprobing, random_state=seed, batch_size=batch_size, max_iter=100, accelerate=True)
+print(f"{'MUtE':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
+train_acc, test_acc, train_std, test_std = nonlinear_probing(x_orig, z, x_test_, z_test, nprobing=nprobing, random_state=seed, batch_size=batch_size, max_iter=100, accelerate=True)
 print(f"{'surrogate':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
 
 # Downstream task evaluation (predicting y)
 if y.size != 0:
     print(f"\n{'Evaluation':<{max_length}}: Probing accuracy for predicting y ↓ (nonlinear probe)")
-    (train_acc, test_acc, train_std, test_std), clfs_orig = train_clfs(x_orig, y, x_test_orig, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed)
+    (train_acc, test_acc, train_std, test_std), clfs_orig = train_clfs(x_orig, y, x_test_orig, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed, batch_size=batch_size, accelerate=True)
     print(f"{'optimal MUtE*':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-    (train_acc, test_acc, train_std, test_std), clfs_erased = train_clfs(x_orig, y, x_test_, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed)
+    (train_acc, test_acc, train_std, test_std), clfs_erased = train_clfs(x_orig, y, x_test_, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed, batch_size=batch_size, accelerate=True)
     print(f"{'surrogate':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
 
     # Fairness evaluation

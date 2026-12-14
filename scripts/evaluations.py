@@ -1,210 +1,254 @@
 #!/usr/bin/python
-import torch
+"""Evaluate erasure models (utility, concept probing, downstream accuracy, fairness) on several datasets.
+
+Run from the repository root, e.g. `python -m scripts.evals`.
+"""
+import copy
 import random
-import numpy as np
-
-from erasers import *
-from configs import *
-from data.utils import load_data
-from eval.erasure import nonlinear_probing
-from eval.utility import utility_MSE
-from eval.fairness import demographic_parity, TPR_RMS, TPR_corr_coef, train_clfs
-
-import sys
 import time
 
-# config_path = "configs/GloVe_KRaM.yml"
-# config_path = "configs/GloVe_FaRM.yml"
-# config_path = "configs/GloVe_nonLEOPARD.yml"
-# config_path = "configs/GloVe_TACO.yml"
-config_path = "configs/GloVe_MUtE.yml"
+import numpy as np
+import pandas as pd
+import torch
 
-# config_path = "configs/biasbios_KRaM.yml"
-# config_path = "configs/biasbios_FaRM.yml"
-# config_path = "configs/biasbios_nonLEOPARD.yml"
-# config_path = "configs/biasbios_TACO.yml"
-# config_path = "configs/biasbios_MUtE.yml"
+import erasers
+from configs import load_config
+from data.utils import load_data
+from eval.erasure import nonlinear_probing
+from eval.fairness import TPR_corr_coef, multiclass_demographic_parity, multiclass_TPR_RMS, train_clfs
+from eval.utility import utility_MSE
 
-# config_path = "configs/DIAL_KRaM.yml"
-# config_path = "configs/DIAL_FaRM.yml"
-# config_path = "configs/DIAL_nonLEOPARD.yml"
-# config_path = "configs/DIAL_TACO.yml"
-# config_path = "configs/DIAL_MUtE.yml"
+DATASETS = ["GloVe", "DIAL", "biasbios", "jigsaw"]
+MODELS = ["original", "LEACE","MUtE", "KRaM", "FaRM", "nonLEOPARD", "TACO", "constant"]
 
-# config_path = "configs/jigsaw_KRaM.yml"
-# config_path = "configs/jigsaw_FaRM.yml"
-# config_path = "configs/jigsaw_nonLEOPARD.yml"
-# config_path = "configs/jigsaw_TACO.yml"
-# config_path = "configs/jigsaw_MUtE.yml"
+# Hyperparameter swept for the rank-based models: name of the init parameter and values per dataset
+RANK_SWEEPS = {
+    "nonLEOPARD": {
+        "param": "rank",
+        "values": {
+            "GloVe": [50, 100, 150, 200, 225, 250, 298],
+            "biasbios": [10, 50, 100, 200, 400, 700, 767],
+            "DIAL": [5, 10, 20, 50, 100, 200, 299],
+            "jigsaw": [10, 20, 50, 100, 200, 300, 400, 508],
+        },
+    },
+    "TACO": {
+        "param": "n_concepts_to_remove",
+        "values": {
+            "GloVe": [2, 10, 50, 100, 150, 199],
+            "biasbios": [1, 10, 30, 50, 75, 99],
+            "DIAL": [1, 10, 30, 50, 75, 99],
+            "jigsaw": [4, 10, 30, 50, 75, 99],
+
+        },
+    },
+}
+
+# Models evaluated without a YAML config: model name -> eraser class in `erasers` (no init parameters)
+CONFIGLESS_MODELS = {"original": "Identity", "LEACE": "LEACE", "constant": "Constant"}
+# Data source passed to `load_data` and seed for config-less models (same as in the YAML configs)
+DATA_SOURCES = {"GloVe": "GloVe", "biasbios": "biasbios", "DIAL": "deepmoji", "jigsaw": "jigsaw"}
+DEFAULT_SEED = 42
+
+N_PROBING = 10
+# GPU probes (TorchMLPClassifier) when available, scikit-learn MLPClassifier otherwise
+ACCELERATE = torch.cuda.is_available()
+PRINT_WIDTH = 30
+RESULT_COLUMNS = [
+    "model", "rank", "dataset", "utility_MSE", "utility_val_MSE", "utility_decoder_params", "fit_time", "transform_time",
+    "z_train_acc", "z_test_acc", "z_train_std", "z_test_std",
+    "y_train_acc", "y_test_acc", "y_train_std", "y_test_std",
+    "dp_mean", "dp_std", "tpr_rms_mean", "tpr_rms_std", "tpr_corr_mean", "tpr_corr_std",
+]
+FAIRNESS_KEYS = [
+    "y_train_acc", "y_test_acc", "y_train_std", "y_test_std",
+    "dp_mean", "dp_std", "tpr_rms_mean", "tpr_rms_std", "tpr_corr_mean", "tpr_corr_std",
+]
+
+OUTPUT_SUFFIX = "results" 
 
 
-
-# Load the configuration
-# ------------------------------------------------------------------
-config = load_config(config_path=config_path)
-print(config)
-
-seed = config.get('seed', None)
-if seed is not None:
+def set_seed(seed):
+    if seed is None:
+        return
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
 
-# Load the dataset
-# ------------------------------------------------------------------
-x, z, y, x_val, z_val, y_val, x_test, z_test, y_test, z_values, y_values = load_data(config['dataset'])
-
-# print the shape of the data
-print("Dataset information:")
-print("-" * 40)
-print(f"{'Name':<20}: {config['dataset']}")
-print(f"{'Train':<20}: {x.shape[0]:<8} samples")
-print(f"{'Validation':<20}: {x_val.shape[0] if x_val is not None else '--':<8} samples")
-print(f"{'Test':<20}: {x_test.shape[0]:<8} samples")
-print(f"{'Input dimension d':<20}: {x.shape[1]:<8}")
-print(f"{'Concept Z':<20}: {z_values} ({len(z_values)} unique values)")
-majority_class = np.bincount(z_test).argmax()
-data_proportion_majority_class = np.mean(z_test == majority_class)
-print(f"{'Majority class':<20}: {z_values[majority_class]} ({data_proportion_majority_class*100:.2f}% of the test data)")
-print(f"{'Task labels Y':<20}: {y_values} ({len(y_values)} unique values)")
-majority_class_y = np.bincount(y_test).argmax() if y_test.size > 0 else None
-if majority_class_y is not None:
-    data_proportion_majority_class_y = np.mean(y_test == majority_class_y) if y_test is not None and y_test.size > 0 else None
-    print(f"{'Majority class Y':<20}: {y_values[majority_class_y]} ({data_proportion_majority_class_y*100:.2f}% of the test data)")
+def get_batch_size(dataset):
+    return 8192 if dataset == "biasbios" else 1024
 
 
-
-####################################################################
-# Training of the erasure model
-####################################################################
-
-# Load the erasure model
-# ------------------------------------------------------------------
-print("\nModel params:")
-print("-" * 40)
+def default_config(dataset, eraser_name):
+    return {
+        "dataset": DATA_SOURCES[dataset],
+        "erasure_model": {"name": eraser_name},
+        "erasure_model_init_params": {},
+        "seed": DEFAULT_SEED,
+    }
 
 
-
-def str_to_class(classname):
-    return getattr(sys.modules[__name__], classname)
-model_name = config["erasure_model"]["name"]
-model_type = str_to_class(model_name)
-
-if not model_name == 'nonLEOPARD':
-    erasure_model = model_type(**config["erasure_model_init_params"])
-else:
-    erasure_model = model_type(**config["erasure_model_init_params"], X_init=x, Z_init=z)
-
-print(f"{'Erasure model':<20}: {model_name}")
-for k,v in config["erasure_model_init_params"].items():
-    print(f"{k:<20}: {v}")
-
-
-# Fit the erasure model and transform the training data
-# ------------------------------------------------------------------
-print("\nModel fitting and data transformation:")
-print("-" * 40)
+def build_configs(dataset, models):
+    """Load one config per model, expanding rank-based models into one config per swept value."""
+    configs = []
+    for model in models:
+        if model in CONFIGLESS_MODELS:
+            configs.append(default_config(dataset, CONFIGLESS_MODELS[model]))
+            continue
+        config = load_config(config_path=f"configs/{dataset}_{model}.yml")
+        sweep = RANK_SWEEPS.get(model)
+        if sweep is None:
+            configs.append(config)
+            continue
+        for value in sweep["values"][dataset]:
+            cfg = copy.deepcopy(config)
+            cfg["erasure_model_init_params"][sweep["param"]] = value
+            configs.append(cfg)
+    return configs
 
 
-
-# measure the time taken to fit the erasure model and transform the data
-erasure_model.optimal_erasure = False
-start_time = time.time()
-erasure_model.fit(x,z)
-fit_time = time.time() - start_time
-print(f"Time taken to fit the erasure model: {fit_time:.2f} seconds")
-
-# measure the time taken to transform the data using the fitted erasure model
-start_time = time.time()
-x_ = erasure_model.transform(x)
-end_time = time.time()
-print(f"Time taken to transform the training data: {end_time - start_time:.2f} seconds")
-x_test_ = erasure_model.transform(x_test)
+def get_rank(config):
+    sweep = RANK_SWEEPS.get(config["erasure_model"]["name"])
+    return None if sweep is None else config["erasure_model_init_params"][sweep["param"]]
 
 
-# # Uncomment to test LEACE
-# from concept_erasure import LeaceEraser
-# x_tensor = torch.from_numpy(x)
-# z_tensor = torch.from_numpy(z)
-# x_test_tensor = torch.from_numpy(x_test)
-# z_test_tensor = torch.from_numpy(z_test)
-# eraser = LeaceEraser.fit(x_tensor, z_tensor)
-# x_ = eraser(x_tensor).detach().cpu().numpy()
-# x_test_ = eraser(x_test_tensor).detach().cpu().numpy()
+def build_erasure_model(config, x, z):
+    model_name = config["erasure_model"]["name"]
+    model_cls = getattr(erasers, model_name)
+    init_params = config["erasure_model_init_params"]
+    if model_name == "nonLEOPARD":
+        return model_cls(**init_params, X_init=x, Z_init=z)
+    return model_cls(**init_params)
 
 
-# # Uncomment to test with original representations
-# x_ = x
-# x_test_ = x_test
+def fit_and_transform(erasure_model, x, z, x_val, x_test):
+    start = time.time()
+    erasure_model.fit(x, z)
+    fit_time = time.time() - start
 
-# Model evaluation
-# ------------------------------------------------------------------
+    start = time.time()
+    x_ = erasure_model.transform(x)
+    transform_time = time.time() - start
 
-if seed is not None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-
-
-print("\nModel evaluation:")
-print("-" * 40)
-nprobing = 5
-max_length = 30
-print(f"\n{'Evaluation':<{max_length}}: Utility MSE ↓")
-print(f"{'original':<{max_length}}: {utility_MSE(x, x):.4f} (approx. 0 expected)") 
-print(f"{'erased':<{max_length}}: {utility_MSE(x, x_):.6f}") 
-print(f"{'constant baseline':<{max_length}}: {utility_MSE(x, np.ones_like(x)):.4f}") 
+    x_val_ = None if x_val is None else erasure_model.transform(x_val)
+    x_test_ = erasure_model.transform(x_test)
+    return x_, x_val_, x_test_, {"fit_time": fit_time, "transform_time": transform_time}
 
 
-
-print(f"\n{'Evaluation':<{max_length}}: Probing accuracy  ↓ (nonlinear probe)")
-train_acc, test_acc, train_std, test_std = nonlinear_probing(x, z, x_test, z_test, nprobing=nprobing, random_state=seed)
-print(f"{'original':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-train_acc, test_acc, train_std, test_std = nonlinear_probing(x_, z, x_test_, z_test, nprobing=nprobing, random_state=seed)
-print(f"{'erased':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-train_acc, test_acc, train_std, test_std = nonlinear_probing(np.ones_like(x), z, np.ones_like(x_test), z_test, nprobing=nprobing, random_state=seed)
-print(f"{'constant baseline':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f}) (approx. {data_proportion_majority_class*100:.2f} expected)")
+def print_header(title):
+    print(f"\n{'Evaluation':<{PRINT_WIDTH}}: {title}")
 
 
-# Downstream task evaluation (predicting y)
-if y.size != 0:
-    print(f"\n{'Evaluation':<{max_length}}: Probing accuracy for predicting y ↓ (nonlinear probe)")
-    (train_acc, test_acc, train_std, test_std), clfs_orig = train_clfs(x, y, x_test, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed)
-    print(f"{'original':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-    (train_acc, test_acc, train_std, test_std), clfs_erased = train_clfs(x_, y, x_test_, y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed)
-    print(f"{'erased':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
-    (train_acc, test_acc, train_std, test_std), clfs_cst = train_clfs(np.ones_like(x), y, np.ones_like(x_test), y_test, ntrain=nprobing, max_iter=10000, ignore_warnings=True, return_clfs=True, random_state=seed)
-    print(f"{'constant baseline':<{max_length}}: train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f}) (approx. {data_proportion_majority_class*100:.2f} expected)")
-
-    # Fairness evaluation
-    print(f"\n{'Evaluation':<{max_length}}: Demographic Parity ↓")
-    dp_mean, dp_std = demographic_parity(x_test, y_test, z_test, clfs_orig)
-    print(f"{'original':<{max_length}}: {dp_mean:.4f} ({dp_std:.4f})")
-    dp_mean, dp_std = demographic_parity(x_test_, y_test, z_test, clfs_erased)
-    print(f"{'erased':<{max_length}}: {dp_mean:.4f} ({dp_std:.4f})")
-    dp_mean, dp_std = demographic_parity(np.ones_like(x_test), y_test, z_test, clfs_cst)
-    print(f"{'constant baseline':<{max_length}}: {dp_mean:.4f} ({dp_std:.4f}) (approx. 0 expected)")
-
-    print(f"\n{'Evaluation':<{max_length}}: TPR-Gap RMS ↓")
-    mean_rms, std_rms = TPR_RMS(x_test, y_test, z_test, 0, 1, clfs_orig)
-    print(f"{'original':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f})")
-    mean_rms, std_rms = TPR_RMS(x_test_, y_test, z_test, 0, 1, clfs_erased)
-    print(f"{'erased':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f})")
-    mean_rms, std_rms = TPR_RMS(np.ones_like(x_test), y_test, z_test, 0, 1, clfs_cst)
-    print(f"{'constant baseline':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f}) (approx. 0 expected)")
-
-    print(f"\n{'Evaluation':<{max_length}}: TPR-Gap correlation coefficient ↓")
-    mean_rms, std_rms = TPR_corr_coef(x_test, y_test, z_test, 0, 1, clfs_orig)
-    print(f"{'original':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f})")
-    mean_rms, std_rms = TPR_corr_coef(x_test_, y_test, z_test, 0, 1, clfs_erased)
-    print(f"{'erased':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f})")
-    mean_rms, std_rms = TPR_corr_coef(np.ones_like(x_test), y_test, z_test, 0, 1, clfs_cst)
-    print(f"{'constant baseline':<{max_length}}: {mean_rms:.4f} ({std_rms:.4f}) (approx. 0 expected)")
+def print_result(text):
+    print(f"{'erased':<{PRINT_WIDTH}}: {text}")
 
 
-print("\n" + "-" * 40)
-print("-" * 40)
-print("-" * 40)
+def print_accuracies(train_acc, test_acc, train_std, test_std):
+    print_result(f"train: {train_acc*100:.2f} ({train_std*100:.2f}), test: {test_acc*100:.2f} ({test_std*100:.2f})")
 
+
+def evaluate_utility(x, x_, x_val, x_val_, x_test, x_test_, batch_size):
+    """Decoder fitted on train, hyperparameters selected on validation, MSE reported on test."""
+    u_mse, details = utility_MSE(
+        x, x_, x_val, x_val_, x_test, x_test_, batch_size=batch_size, max_iter=200, return_details=True,
+    )
+    print_header("Utility MSE ↓ (held-out)")
+    print_result(f"test: {u_mse:.6f}, val: {details['val_MSE']:.6f}, decoder: {details['best_params']}")
+    return {
+        "utility_MSE": u_mse,
+        "utility_val_MSE": details["val_MSE"],
+        "utility_decoder_params": str(details["best_params"]),
+    }
+
+
+def evaluate_concept_probing(x_, z, x_test_, z_test, seed, batch_size):
+    print_header("Probing accuracy  ↓ (nonlinear probe)")
+    train_acc, test_acc, train_std, test_std = nonlinear_probing(
+        x_, z, x_test_, z_test, nprobing=N_PROBING, random_state=seed, batch_size=batch_size, max_iter=100,
+        accelerate=ACCELERATE,
+    )
+    print_accuracies(train_acc, test_acc, train_std, test_std)
+    return {"z_train_acc": train_acc, "z_test_acc": test_acc, "z_train_std": train_std, "z_test_std": test_std}
+
+
+def evaluate_downstream_and_fairness(x_, y, x_test_, y_test, z_test, seed, batch_size):
+    if y.size == 0:
+        return dict.fromkeys(FAIRNESS_KEYS)
+
+    print_header("Probing accuracy for predicting y ↓ (nonlinear probe)")
+    (train_acc, test_acc, train_std, test_std), clfs = train_clfs(
+        x_, y, x_test_, y_test, ntrain=N_PROBING, max_iter=100, ignore_warnings=True,
+        return_clfs=True, random_state=seed, batch_size=batch_size, accelerate=ACCELERATE,
+    )
+    print_accuracies(train_acc, test_acc, train_std, test_std)
+
+    print_header("Demographic Parity ↓")
+    dp_mean, dp_std = multiclass_demographic_parity(x_test_, y_test, z_test, clfs)
+    print_result(f"{dp_mean:.4f} ({dp_std:.4f})")
+
+    print_header("TPR-Gap RMS ↓")
+    rms_mean, rms_std = multiclass_TPR_RMS(x_test_, y_test, z_test, clfs)
+    print_result(f"{rms_mean:.4f} ({rms_std:.4f})")
+
+    print_header("TPR-Gap correlation coefficient ↓")
+    corr_mean, corr_std = TPR_corr_coef(x_test_, y_test, z_test, 0, 1, clfs)
+    print_result(f"{corr_mean:.4f} ({corr_std:.4f})")
+
+    return dict(zip(FAIRNESS_KEYS, [
+        train_acc, test_acc, train_std, test_std,
+        dp_mean, dp_std, rms_mean, rms_std, corr_mean, corr_std,
+    ]))
+
+
+def evaluate_config(config, dataset, data, seed):
+    x, z, y, x_val, x_test, z_test, y_test = data
+    batch_size = get_batch_size(dataset)
+    print(config)
+
+    result = {"model": config["erasure_model"]["name"], "rank": get_rank(config), "dataset": dataset}
+
+    erasure_model = build_erasure_model(config, x, z)
+    x_, x_val_, x_test_, timings = fit_and_transform(erasure_model, x, z, x_val, x_test)
+    result.update(timings)
+
+    set_seed(seed)
+    result.update(evaluate_utility(x, x_, x_val, x_val_, x_test, x_test_, batch_size)) 
+    result.update(evaluate_concept_probing(x_, z, x_test_, z_test, seed, batch_size))
+    result.update(evaluate_downstream_and_fairness(x_, y, x_test_, y_test, z_test, seed, batch_size)) 
+    return result
+
+
+def run_dataset(dataset, models=MODELS):
+    configs = build_configs(dataset, models)
+    # All configs of a dataset share the same seed and data source
+    # seed = configs[-1].get("seed")
+    seed = 42
+    set_seed(seed)
+    for c in configs:
+        c["seed"] = seed
+
+
+    x, z, y, x_val, z_val, _, x_test, z_test, y_test, _, _ = load_data(configs[-1]["dataset"])
+    data = (x, z, y, x_val, x_test, z_test, y_test)
+    print(f"Majority class z (target): {np.bincount(z).argmax()} (proportion: {np.bincount(z).max() / len(z):.4f})")
+    if y.any():
+        print(f"Majority class y (downstream): {np.bincount(y).argmax()} (proportion: {np.bincount(y).max() / len(y):.4f})")
+
+    output_path = f"./outputs/{dataset}_{OUTPUT_SUFFIX}.csv"
+    results = []
+    for config in configs:
+        results.append(evaluate_config(config, dataset, data, seed))
+        # Save after each config so partial results survive an interruption
+        pd.DataFrame(results, columns=RESULT_COLUMNS).to_csv(output_path, index=False)
+    return pd.DataFrame(results, columns=RESULT_COLUMNS)
+
+
+def main():
+    for dataset in DATASETS:
+        print(f"\n{'=' * 70}\nDataset: {dataset}\n{'=' * 70}")
+        run_dataset(dataset)
+
+
+if __name__ == "__main__":
+    main()

@@ -7,7 +7,7 @@ erasure_model:
 erasure_model_init_params:
   rotation: pca
   rotation_scheme: alternate
-  nsteps:  150 
+  nsteps:  30 
   bins: 1000
   
 seed: 123

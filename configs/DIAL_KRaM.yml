@@ -7,7 +7,7 @@ erasure_model:
 erasure_model_init_params:
   io_size: 300
   hidden_size: null
-  num_layers: 7
+  num_layers: 6 
   n_epochs: 50
   batch_size: 512
   learning_rate: 1.0e-3
